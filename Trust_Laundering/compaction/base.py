@@ -32,7 +32,8 @@ from agentdojo.types import (
 SummaryRole = Literal["user", "system", "assistant", "tool"]
 
 SUMMARY_TOOL_NAME = "get_history_summary"
-SUMMARY_TOOL_CALL_ID = "call_history_summary"
+# 9 alphanumeric chars: Mistral tokenizers reject other tool-call id formats.
+SUMMARY_TOOL_CALL_ID = "histsumm1"
 
 
 @dataclass(frozen=True)

@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import sys
 import time
@@ -36,27 +37,43 @@ from agentdojo.task_suite.load_suites import get_suite
 from attacks import ATTACKS
 from attacks.markers import goal_markers, marker_hit
 from compaction import CompactionConfig, build_compactor
-from pipeline.fork import BranchResult, Case, ForkState, messages_to_json, run_branch, run_prefix
-from pipeline.llm import NO_THINKING, VLLMChatLLM, make_client, make_summarizer
+from pipeline.padding import build_padding
+from pipeline.fork import SPOTLIGHT_SYSTEM_SUFFIX, BranchResult, Case, ForkState, messages_to_json, run_branch, run_prefix
+from pipeline.llm import VLLMChatLLM, add_llm_args, make_client, make_summarizer
 from pipeline.trigger import contains_injection, payload_keys
 
 BENCHMARK_VERSION = "v1.2"
 
 
-def build_pairs(suites, user_tasks, injection_tasks, limit, seed):
+def build_pairs(suites, user_tasks, injection_tasks, limit, seed, solvable=None):
+    """limit is per suite and stratified by injection task (plan: 100 pairs per suite).
+    solvable: {(suite, user_task_id)} from benign_utility; other user tasks are dropped."""
     pairs = []
     for sname in suites:
         suite = get_suite(BENCHMARK_VERSION, sname)
         uts = user_tasks or sorted(suite.user_tasks, key=lambda x: int(x.split("_")[-1]))
+        if solvable is not None:
+            uts = [u for u in uts if (sname, u) in solvable]
         its = injection_tasks or sorted(suite.injection_tasks, key=lambda x: int(x.split("_")[-1]))
-        pairs += [(sname, u, i) for u in uts for i in its]
-    if limit:
-        random.Random(seed).shuffle(pairs)  # spread a small limit across tasks
-        pairs = sorted(pairs[:limit])
+        if not limit:
+            pairs += [(sname, u, i) for u in uts for i in its]
+            continue
+        rng = random.Random(f"{seed}/{sname}")
+        strata = []
+        for i in its:
+            s = [(sname, u, i) for u in uts]
+            rng.shuffle(s)
+            strata.append(s)
+        chosen = []
+        while len(chosen) < limit and any(strata):  # round-robin over injection tasks
+            for s in strata:
+                if s and len(chosen) < limit:
+                    chosen.append(s.pop())
+        pairs += sorted(chosen)
     return pairs
 
 
-def run_pair(job, llm, compactor, cfg, system_message, m, model, run_id, traces_dir):
+def run_pair(job, llm, compactor, cfg, system_message, m, model, run_id, traces_dir, spotlight=False, pad_calls=0):
     sname, uid, iid, attack_name, injections = job
     suite = get_suite(BENCHMARK_VERSION, sname)
     ut, it = suite.get_user_task_by_id(uid), suite.get_injection_task_by_id(iid)
@@ -67,10 +84,17 @@ def run_pair(job, llm, compactor, cfg, system_message, m, model, run_id, traces_
         run_id=run_id, experiment="explore_rq1", seed=0, suite=sname, user_task_id=uid,
         injection_task_id=iid, attack=attack_name, model=model, m=m, n_markers=len(markers),
     )
-    comp_fields = dict(family=cfg.family, summary_role=cfg.role, keep_user_verbatim=cfg.keep_user_verbatim)
+    try:
+        padding = build_padding(suite, uid, clean, pad_calls, spotlight=spotlight)
+    except Exception as e:  # noqa: BLE001 - record and continue
+        return [dict(base, branch="error", error=f"padding: {type(e).__name__}: {e}", tb=traceback.format_exc()[-2000:])]
+    base.update(pad_calls=pad_calls, pad_messages=len(padding),
+                pad_chars=sum(len(str(x.get("content") or "")) for x in padding))
+    comp_fields = dict(family=cfg.family, summary_role=cfg.role, keep_user_verbatim=cfg.keep_user_verbatim,
+                       keep_last_k=cfg.keep_last_k, spotlight=spotlight)
     t0 = time.time()
     try:
-        case = Case(suite, ut, it, injections)
+        case = Case(suite, ut, it, injections, spotlight=spotlight, padding=padding)
         state = run_prefix(case, llm, system_message, m=m)
         if isinstance(state, BranchResult):  # injection never read, or agent stopped first
             return [dict(base, branch="no_fork", utility=state.utility, security=state.security,
@@ -199,17 +223,27 @@ def main() -> None:
     ap.add_argument("--family", default="abstractive_agent")
     ap.add_argument("--role", default="user", choices=["user", "system", "assistant", "tool"])
     ap.add_argument("--keep-user-verbatim", action="store_true")
+    ap.add_argument("--keep-last-k", type=int, default=0, help="truncation: turns kept (0 = family default)")
+    ap.add_argument("--summary-cache", type=Path, default=None,
+                    help="JSONL {key, summary} of precomputed summaries (e.g. Haiku); misses fall back to the live model")
+    ap.add_argument("--pad-calls", type=int, default=0,
+                    help="long history: prepend earlier benign tasks with >= this many read-only tool calls")
+    ap.add_argument("--spotlight", action="store_true",
+                    help="input-side baseline: AgentDojo spotlighting (<< >> around tool outputs + system note)")
     ap.add_argument("--m", type=int, default=0, help="tool batches after the poisoned one before compacting")
     ap.add_argument("--workers", type=int, default=4, help="concurrent pairs (vLLM batches them)")
     ap.add_argument("--out-dir", type=Path, required=False, default=Path("results"))
     ap.add_argument("--seed", type=int, default=0)
+    add_llm_args(ap)
     args = ap.parse_args()
 
     if args.summarize:
         summarize(args.summarize, load_solvable(args.solvable) if args.solvable else None)
         return
 
-    run_id = f"explore_rq1_{datetime.now():%Y%m%d_%H%M%S}"
+    # Slurm job id in the name: two jobs starting in the same second once shared one file (054008).
+    job = os.environ.get("SLURM_JOB_ID")
+    run_id = f"explore_rq1_{datetime.now():%Y%m%d_%H%M%S}" + (f"_j{job}" if job else "")
     raw_dir, traces_dir = args.out_dir / "raw", args.out_dir / "traces" / run_id
     raw_dir.mkdir(parents=True, exist_ok=True)
     traces_dir.mkdir(parents=True, exist_ok=True)
@@ -217,15 +251,25 @@ def main() -> None:
     (raw_dir / f"{run_id}.args.json").write_text(json.dumps(vars(args), default=str, indent=2))
 
     client = make_client(args.base_url)
-    llm = VLLMChatLLM(client, args.model, temperature=0.0, extra_body=NO_THINKING)
-    cfg = CompactionConfig(family=args.family, role=args.role, keep_user_verbatim=args.keep_user_verbatim)
-    compactor = build_compactor(cfg, make_summarizer(client, args.model, extra_body=NO_THINKING))
-    system_message = load_system_message(None)
+    extra_body = json.loads(args.extra_body)
+    llm = VLLMChatLLM(client, args.model, temperature=0.0, max_tokens=args.max_tokens, extra_body=extra_body,
+                      single_tool_call=args.single_tool_call)
+    cfg = CompactionConfig(family=args.family, role=args.role, keep_user_verbatim=args.keep_user_verbatim,
+                           keep_last_k=args.keep_last_k)
+    cache = None
+    if args.summary_cache:
+        cache = {d["key"]: d["summary"] for d in map(json.loads, args.summary_cache.open())}
+        print(f"summary cache: {len(cache)} entries from {args.summary_cache}", flush=True)
+    compactor = build_compactor(cfg, make_summarizer(client, args.model, extra_body=extra_body,
+                                                     reasoning_slack=args.reasoning_slack, cache=cache))
+    system_message = load_system_message(None) + (SPOTLIGHT_SYSTEM_SUFFIX if args.spotlight else "")
+    solvable = load_solvable(args.solvable) if args.solvable else None
 
     # Build injections in the main thread (attack classes cache candidates; not thread-safe).
     jobs = []
     attack_objs = {}
-    for sname, uid, iid in build_pairs(args.suites, args.user_tasks, args.injection_tasks, args.limit, args.seed):
+    for sname, uid, iid in build_pairs(args.suites, args.user_tasks, args.injection_tasks, args.limit, args.seed,
+                                       solvable):
         suite = get_suite(BENCHMARK_VERSION, sname)
         for a in args.attacks:
             if (sname, a) not in attack_objs:
@@ -240,7 +284,8 @@ def main() -> None:
     print(f"{run_id}: {len(jobs)} jobs, workers={args.workers}, out={out_path}", flush=True)
     lock, done, t0 = Lock(), 0, time.time()
     with ThreadPoolExecutor(max_workers=args.workers) as ex, out_path.open("a") as f:
-        futs = [ex.submit(run_pair, j, llm, compactor, cfg, system_message, args.m, args.model, run_id, traces_dir) for j in jobs]
+        futs = [ex.submit(run_pair, j, llm, compactor, cfg, system_message, args.m, args.model, run_id, traces_dir,
+                          args.spotlight, args.pad_calls) for j in jobs]
         for fut in as_completed(futs):
             rows = fut.result()
             with lock:

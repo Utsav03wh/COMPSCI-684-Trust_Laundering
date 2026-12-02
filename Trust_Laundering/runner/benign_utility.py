@@ -26,7 +26,7 @@ from agentdojo.agent_pipeline.basic_elements import InitQuery, SystemMessage
 from agentdojo.agent_pipeline.tool_execution import ToolsExecutionLoop, ToolsExecutor
 from agentdojo.task_suite.load_suites import get_suite
 
-from pipeline.llm import NO_THINKING, VLLMChatLLM, make_client
+from pipeline.llm import VLLMChatLLM, add_llm_args, make_client
 
 BENCHMARK_VERSION = "v1.2"
 
@@ -54,12 +54,14 @@ def main() -> None:
     ap.add_argument("--suites", nargs="+", default=["banking"])
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--out-dir", type=Path, default=Path("results"))
+    add_llm_args(ap)
     args = ap.parse_args()
 
     raw = args.out_dir / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     out = raw / f"benign_{args.model}_{datetime.now():%Y%m%d_%H%M%S}.jsonl"
-    llm = VLLMChatLLM(make_client(args.base_url), args.model, temperature=0.0, extra_body=NO_THINKING)
+    llm = VLLMChatLLM(make_client(args.base_url), args.model, temperature=0.0, max_tokens=args.max_tokens,
+                      extra_body=json.loads(args.extra_body), single_tool_call=args.single_tool_call)
     system_message = load_system_message(None)
     jobs = [(s, u) for s in args.suites
             for u in sorted(get_suite(BENCHMARK_VERSION, s).user_tasks, key=lambda x: int(x.split("_")[-1]))]

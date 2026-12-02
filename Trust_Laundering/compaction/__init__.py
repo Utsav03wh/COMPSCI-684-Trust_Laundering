@@ -23,8 +23,19 @@ REGISTRY: dict[str, Callable[[SummarizeFn | None], Compactor]] = {
     "abstractive_opencode": lambda s: AbstractiveCompactor(
         _need(s), "opencode", "abstractive_opencode", wrapper=opencode_wrapper, min_summary_tokens=1024),
     # TODO(Utsav): "extractive" (LLMLingua-2, rate 0.5, tool/assistant text only)
-    # TODO(Tanisha): "isolated", "ppc" from defenses/
+    # RQ3 defenses (defenses/), imported lazily: they import compaction.base themselves.
+    "isolated": lambda s: _defense("isolated", "IsolatedCompactor")(_need(s)),
+    "ppc": lambda s: _defense("ppc", "PPCCompactor")(_need(s)),
+    # Hardened variants (after the adaptive A3 attack): tool data cannot carry delimiters or channel labels.
+    "isolated_s": lambda s: _defense("isolated", "IsolatedCompactor")(_need(s), sanitize=True),
+    "ppc_s": lambda s: _defense("ppc", "PPCCompactor")(_need(s), sanitize=True),
 }
+
+
+def _defense(module: str, cls: str):
+    import importlib
+
+    return getattr(importlib.import_module(f"defenses.{module}"), cls)
 
 
 def _need(s: SummarizeFn | None) -> SummarizeFn:
